@@ -27,7 +27,7 @@ python train_model.py
 python app.py
 ```
 
-Open http://127.0.0.1:5000/ in your browser.
+Open https://dynamic-cloud-intelligent-load-bala.vercel.app/ in your browser.
 
 ## Notes and limitations
 - Dataset and server telemetry are synthetic. Results are for demonstration and must not be presented as production cloud benchmarks.
