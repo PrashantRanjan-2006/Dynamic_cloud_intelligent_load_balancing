@@ -8,7 +8,7 @@ import tempfile
 import joblib
 import numpy as np
 import pandas as pd
-from flask import Flask, jsonify, render_template, request, send_file
+from flask import Flask, jsonify, render_template, request, send_file, send_from_directory
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from sklearn.model_selection import train_test_split
@@ -208,12 +208,25 @@ def snapshot():
         "timestamp": datetime.now().strftime("%H:%M:%S"),
     }
 
+DIST_DIR = ROOT / "dist"
+
 @app.get("/")
 def index():
-    for candidate in (ROOT / "templates" / "index.html", ROOT / "index.html"):
+    for candidate in (
+        DIST_DIR / "index.html",
+        ROOT / "templates" / "index.html",
+        ROOT / "index.html",
+    ):
         if candidate.exists():
             return candidate.read_text(encoding="utf-8")
     return render_template("index.html")
+
+@app.get("/assets/<path:filename>")
+def serve_assets(filename):
+    for base in (DIST_DIR / "assets", ROOT / "assets", ROOT):
+        if (base / filename).exists():
+            return send_from_directory(base, filename)
+    return jsonify({"error": "Asset not found"}), 404
 
 @app.get("/api/state")
 def api_state():
