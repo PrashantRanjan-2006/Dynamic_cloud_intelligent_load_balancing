@@ -2,24 +2,125 @@ from __future__ import annotations
 from pathlib import Path
 from threading import Lock
 from datetime import datetime
+import os
 import random
+import tempfile
 import joblib
 import numpy as np
 import pandas as pd
 from flask import Flask, jsonify, render_template, request, send_file
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from sklearn.model_selection import train_test_split
 
 from scheduler import choose_ml_server, choose_round_robin
 
 app = Flask(__name__)
 ROOT = Path(__file__).resolve().parent
+TMP_DIR = Path(tempfile.gettempdir()) / "dynamic_cloud_lb"
 MODEL_PATH = ROOT / "ml_model" / "workload_model.joblib"
+TMP_MODEL_PATH = TMP_DIR / "workload_model.joblib"
 DATA_PATH = ROOT / "dataset" / "server_workload.csv"
+TMP_DATA_PATH = TMP_DIR / "server_workload.csv"
+DELETED_MARKER = TMP_DIR / ".dataset_deleted"
 lock = Lock()
 
+FEATURES = ["cpu", "memory", "active_requests", "response_time", "previous_load"]
+
+def build_synthetic_dataframe(rows=6000, seed=42):
+    rng = np.random.default_rng(seed)
+    cpu = rng.uniform(1, 99, rows)
+    memory = rng.uniform(5, 99, rows)
+    active_requests = rng.integers(0, 500, rows)
+    response_time = rng.uniform(25, 550, rows)
+    previous_load = rng.uniform(0, 100, rows)
+
+    request_pressure = active_requests / 5.0
+    response_pressure = response_time / 5.5
+    noise = rng.normal(0, 4.0, rows)
+    future_load = np.clip(
+        0.38 * cpu
+        + 0.27 * memory
+        + 0.16 * request_pressure
+        + 0.09 * response_pressure
+        + 0.10 * previous_load
+        + noise,
+        0,
+        100,
+    )
+    return pd.DataFrame({
+        "cpu": cpu,
+        "memory": memory,
+        "active_requests": active_requests,
+        "response_time": response_time,
+        "previous_load": previous_load,
+        "future_load": future_load,
+    })
+
+def get_active_data_path() -> Path | None:
+    if DELETED_MARKER.exists():
+        return None
+    if TMP_DATA_PATH.exists():
+        return TMP_DATA_PATH
+    if DATA_PATH.exists():
+        return DATA_PATH
+    return None
+
+def save_dataframe(df: pd.DataFrame) -> Path:
+    if DELETED_MARKER.exists():
+        DELETED_MARKER.unlink()
+    for target in (DATA_PATH, TMP_DATA_PATH):
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            df.to_csv(target, index=False)
+            return target
+        except OSError:
+            continue
+    raise RuntimeError("Unable to write dataset file.")
+
 def load_model_bundle():
-    if not MODEL_PATH.exists():
-        raise RuntimeError("ML model missing. Run generate_data.py and train_model.py first.")
-    return joblib.load(MODEL_PATH)
+    for candidate in (MODEL_PATH, TMP_MODEL_PATH):
+        if candidate.exists():
+            return joblib.load(candidate)
+
+    data_file = get_active_data_path()
+    if data_file is not None:
+        data = pd.read_csv(data_file)
+    else:
+        data = build_synthetic_dataframe()
+        save_dataframe(data)
+
+    X = data[FEATURES]
+    y = data["future_load"]
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.2, random_state=42
+    )
+    model = RandomForestRegressor(
+        n_estimators=100,
+        max_depth=12,
+        min_samples_leaf=2,
+        random_state=42,
+        n_jobs=1,
+    )
+    model.fit(X_train, y_train)
+    predicted = model.predict(X_test)
+    bundle = {
+        "model": model,
+        "features": FEATURES,
+        "metrics": {
+            "mae": float(mean_absolute_error(y_test, predicted)),
+            "rmse": float(mean_squared_error(y_test, predicted) ** 0.5),
+            "r2": float(r2_score(y_test, predicted)),
+        },
+    }
+    for target in (MODEL_PATH, TMP_MODEL_PATH):
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            joblib.dump(bundle, target)
+            break
+        except OSError:
+            continue
+    return bundle
 
 MODEL_BUNDLE = load_model_bundle()
 
@@ -158,13 +259,14 @@ def api_reset():
 
 @app.get("/api/dataset")
 def api_dataset():
-    if not DATA_PATH.exists():
-        return jsonify({"error": "Dataset not found. Run generate_data.py first."}), 404
+    active_path = get_active_data_path()
+    if active_path is None:
+        return jsonify({"error": "Dataset not found. Generate or upload a CSV dataset."}), 404
 
     offset = max(0, request.args.get("offset", default=0, type=int))
     limit = min(200, max(1, request.args.get("limit", default=25, type=int)))
 
-    df = pd.read_csv(DATA_PATH)
+    df = pd.read_csv(active_path)
     total_rows = len(df)
     offset = min(offset, max(0, total_rows - 1)) if total_rows else 0
     slice_df = df.iloc[offset : offset + limit].copy()
@@ -180,8 +282,14 @@ def api_dataset():
         for col in df.columns
     }
 
+    display_file = (
+        str(active_path.relative_to(ROOT)).replace("\\", "/")
+        if active_path.is_relative_to(ROOT)
+        else f"dataset/{active_path.name}"
+    )
+
     return jsonify({
-        "file": str(DATA_PATH.relative_to(ROOT)).replace("\\", "/"),
+        "file": display_file,
         "total_rows": total_rows,
         "columns": list(df.columns),
         "offset": offset,
@@ -192,9 +300,10 @@ def api_dataset():
 
 @app.get("/api/dataset/download")
 def api_dataset_download():
-    if not DATA_PATH.exists():
-        return jsonify({"error": "Dataset not found. Run generate_data.py first."}), 404
-    return send_file(DATA_PATH, as_attachment=True, download_name="server_workload.csv")
+    active_path = get_active_data_path()
+    if active_path is None:
+        return jsonify({"error": "Dataset not found. Generate or upload a CSV dataset."}), 404
+    return send_file(active_path, as_attachment=True, download_name="server_workload.csv")
 
 REQUIRED_DATASET_COLUMNS = [
     "cpu",
@@ -223,8 +332,7 @@ def api_dataset_upload():
     if df.empty:
         return jsonify({"error": "Uploaded CSV has no rows."}), 400
 
-    DATA_PATH.parent.mkdir(parents=True, exist_ok=True)
-    df.to_csv(DATA_PATH, index=False)
+    save_dataframe(df)
     return jsonify({
         "message": f"Uploaded {uploaded.filename} ({len(df):,} rows).",
         "total_rows": len(df),
@@ -232,10 +340,8 @@ def api_dataset_upload():
 
 @app.post("/api/dataset/generate")
 def api_dataset_generate():
-    from generate_data import main as generate_main
-
-    generate_main()
-    df = pd.read_csv(DATA_PATH)
+    df = build_synthetic_dataframe()
+    save_dataframe(df)
     return jsonify({
         "message": f"Generated synthetic dataset ({len(df):,} rows).",
         "total_rows": len(df),
@@ -243,9 +349,18 @@ def api_dataset_generate():
 
 @app.delete("/api/dataset")
 def api_dataset_delete():
-    if not DATA_PATH.exists():
+    active_path = get_active_data_path()
+    if active_path is None:
         return jsonify({"error": "Dataset already removed."}), 404
-    DATA_PATH.unlink()
+
+    for target in (TMP_DATA_PATH, DATA_PATH):
+        if target.exists():
+            try:
+                target.unlink()
+            except OSError:
+                pass
+    DELETED_MARKER.parent.mkdir(parents=True, exist_ok=True)
+    DELETED_MARKER.write_text("deleted", encoding="utf-8")
     return jsonify({"message": "Dataset removed."})
 
 if __name__ == "__main__":
