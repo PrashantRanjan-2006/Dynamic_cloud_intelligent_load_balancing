@@ -210,6 +210,9 @@ def snapshot():
 
 @app.get("/")
 def index():
+    for candidate in (ROOT / "templates" / "index.html", ROOT / "index.html"):
+        if candidate.exists():
+            return candidate.read_text(encoding="utf-8")
     return render_template("index.html")
 
 @app.get("/api/state")
